@@ -14651,9 +14651,16 @@ impl SessionManager {
               &cookie_header,
               xd_prompt,
               clear_ctx,
+              &attachments,
               Some(prog_tx.clone()),
             )
             .await
+          } else if (key.provider_id.is_dot() || key.provider_id.is_cue()) && !attachments.is_empty() {
+            // Never silently drop attachments: these two protocols have no
+            // upload path yet, so say so instead of sending text only.
+            crate::protocol_client::ProtocolOutcome::FallbackWebView(
+              "该模型暂不支持接收图片/附件，已取消发送（不会只发文字）。请改用小豆、Muse、Hark 或 API 成员发送附件。".to_string(),
+            )
           } else if key.provider_id.is_dot() {
             let dot_prompt = context_prompt.as_deref().unwrap_or(&content);
             match crate::protocol_dot::send_and_stream_reply_with_meta(
@@ -19402,6 +19409,7 @@ impl SessionManager {
             workdir: None,
             created_at_ms: ext.created_at_ms,
             provider_preset: ext.provider_preset.trim().chars().take(40).collect(),
+            api_style: group_transport::normalize_api_style(&ext.api_style),
             supports_vision: ext.supports_vision,
             enable_computer_use: ext.enable_computer_use,
             host_device_id: ext.host_device_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
@@ -19422,6 +19430,7 @@ impl SessionManager {
             ext.args,
             ext.workdir.as_deref(),
             &ext.provider_preset,
+            &ext.api_style,
             ext.supports_vision,
             ext.enable_computer_use,
             Some(ext.created_at_ms),
@@ -24904,7 +24913,7 @@ impl SessionManager {
       #[cfg(target_os = "ios")]
       let msg = "当前系统 WKWebView 不支持独立会话隔离（需 iOS 16+）";
       #[cfg(not(target_os = "ios"))]
-      let msg = "当前设备系统 WebView 不支持 MULTI_PROFILE 多资料隔离，请先更新 Android System WebView 后重试";
+      let msg = "当前设备 WebView 不支持独立会话隔离，无法打开账号页面";
       locked.notice = Some(msg.to_string());
       return Ok(Self::snapshot_from_locked(&locked));
     }
@@ -27721,6 +27730,7 @@ impl SessionManager {
     args: Vec<String>,
     workdir: Option<String>,
     provider_preset: Option<String>,
+    api_style: Option<String>,
     supports_vision: Option<bool>,
     enable_computer_use: Option<bool>,
   ) -> Result<ManagerSnapshot, String> {
@@ -27742,6 +27752,7 @@ impl SessionManager {
       args,
       workdir.as_deref(),
       provider_preset.as_deref().unwrap_or(""),
+      api_style.as_deref().unwrap_or(""),
       supports_vision.unwrap_or(false),
       enable_computer_use.unwrap_or(false),
       created_at,
@@ -32364,6 +32375,7 @@ impl SessionManager {
     let prompt = if !user_uploads.is_empty()
       && !member_key.provider_id.is_hark()
       && !member_key.provider_id.is_muse()
+      && !member_key.provider_id.is_xiaodou()
     {
       let notes = user_uploads
         .iter()
@@ -32548,6 +32560,7 @@ impl SessionManager {
         &cookie_header,
         &prompt,
         false,
+        &user_uploads,
         Some(prog_tx.clone()),
       )
       .await
@@ -32944,6 +32957,7 @@ impl SessionManager {
           &cookie_all,
           "请只回复两个字母：OK",
           false,
+          &[],
           None,
         )
         .await;
@@ -35331,6 +35345,7 @@ impl SessionManager {
             &cookie_header,
             prompt,
             true,
+            attachments,
             progress_tx.clone(),
           )
           .await
