@@ -548,7 +548,9 @@ internal object LegacyCookieVault {
             WebStorage.getInstance().getOrigins { origins ->
                 runCatching {
                     val storage = WebStorage.getInstance()
-                    origins?.keys?.forEach { origin ->
+                    // getOrigins delivers a raw Map, so keys arrive as Any.
+                    origins?.keys?.forEach { key ->
+                        val origin = key as? String ?: return@forEach
                         if (!isPreservedOrigin(origin)) {
                             storage.deleteOrigin(origin)
                         }
