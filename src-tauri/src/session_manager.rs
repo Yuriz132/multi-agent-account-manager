@@ -14651,9 +14651,16 @@ impl SessionManager {
               &cookie_header,
               xd_prompt,
               clear_ctx,
+              &attachments,
               Some(prog_tx.clone()),
             )
             .await
+          } else if (key.provider_id.is_dot() || key.provider_id.is_cue()) && !attachments.is_empty() {
+            // Never silently drop attachments: these two protocols have no
+            // upload path yet, so say so instead of sending text only.
+            crate::protocol_client::ProtocolOutcome::FallbackWebView(
+              "该模型暂不支持接收图片/附件，已取消发送（不会只发文字）。请改用小豆、Muse、Hark 或 API 成员发送附件。".to_string(),
+            )
           } else if key.provider_id.is_dot() {
             let dot_prompt = context_prompt.as_deref().unwrap_or(&content);
             match crate::protocol_dot::send_and_stream_reply_with_meta(
@@ -32368,6 +32375,7 @@ impl SessionManager {
     let prompt = if !user_uploads.is_empty()
       && !member_key.provider_id.is_hark()
       && !member_key.provider_id.is_muse()
+      && !member_key.provider_id.is_xiaodou()
     {
       let notes = user_uploads
         .iter()
@@ -32552,6 +32560,7 @@ impl SessionManager {
         &cookie_header,
         &prompt,
         false,
+        &user_uploads,
         Some(prog_tx.clone()),
       )
       .await
@@ -32948,6 +32957,7 @@ impl SessionManager {
           &cookie_all,
           "请只回复两个字母：OK",
           false,
+          &[],
           None,
         )
         .await;
@@ -35335,6 +35345,7 @@ impl SessionManager {
             &cookie_header,
             prompt,
             true,
+            attachments,
             progress_tx.clone(),
           )
           .await
