@@ -24904,7 +24904,7 @@ impl SessionManager {
       #[cfg(target_os = "ios")]
       let msg = "当前系统 WKWebView 不支持独立会话隔离（需 iOS 16+）";
       #[cfg(not(target_os = "ios"))]
-      let msg = "当前设备系统 WebView 不支持 MULTI_PROFILE 多资料隔离，请先更新 Android System WebView 后重试";
+      let msg = "当前设备 WebView 不支持独立会话隔离，无法打开账号页面";
       locked.notice = Some(msg.to_string());
       return Ok(Self::snapshot_from_locked(&locked));
     }
