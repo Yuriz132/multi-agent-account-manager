@@ -6196,11 +6196,9 @@ impl SessionManager {
     tauri::async_runtime::spawn(async move {
       let mut triggered_waiting: HashSet<(String, String)> = HashSet::new();
       loop {
-        if !mgr.auto_approve.load(Ordering::SeqCst) {
-          triggered_waiting.clear();
-          tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-          continue;
-        }
+        // Group approvals are always guarded (a group must not stall);
+        // direct-chat auto-approve still follows the user setting.
+        let direct_auto = mgr.auto_approve.load(Ordering::SeqCst);
         if triggered_waiting.len() > 256 {
           triggered_waiting.clear();
         }
@@ -6292,7 +6290,7 @@ impl SessionManager {
               if pid.is_muse() {
                 push_muse_target(&k, false);
               }
-              if pid.is_muse() || pid.is_hark() {
+              if direct_auto && (pid.is_muse() || pid.is_hark()) {
                 if let Some(decision) = pick_protocol_auto_approve_decision(&pid, ap) {
                   if triggered_waiting.insert((m.id.clone(), ap.approval_id.clone())) {
                     direct_ap.push((pid.clone(), c.account_uuid.clone(), m.id.clone(), decision));
@@ -6323,7 +6321,7 @@ impl SessionManager {
           });
         }
 
-        if targets.is_empty() {
+        if !direct_auto || targets.is_empty() {
           tokio::time::sleep(std::time::Duration::from_secs(3)).await;
           continue;
         }
@@ -32613,12 +32611,16 @@ impl SessionManager {
         )
         .await
     };
+    // Group chat must never stall on an approval nobody clicks (LangGraph
+    // interrupt/resume pattern): non-dangerous approvals auto-resolve here;
+    // dangerous ones fall through to the bounded wait below.
+    let group_auto_approve = AtomicBool::new(true);
     let outcome = auto_resolve_protocol_approvals(
       &member_key.provider_id,
       proxy_url.as_ref(),
       &cookie_header,
       bound_thread_url.as_deref(),
-      &self.auto_approve,
+      &group_auto_approve,
       true,
       initial_outcome,
       Some(prog_tx),
@@ -32789,7 +32791,49 @@ impl SessionManager {
             true,
           )
           .await;
-        Some(None)
+        // Bounded human-in-the-loop wait: if nobody decides within 120s,
+        // skip this member so commander/review pipelines keep moving
+        // instead of hanging forever. A decision resumes via
+        // resolve_group_approval updating this same message.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+          if tokio::time::Instant::now() >= deadline {
+            self
+              .update_group_message_state(
+                app,
+                group_id,
+                msg_id,
+                GroupReplyStatus::Error,
+                None,
+                Some(Some(
+                  "审批等待超时（120 秒无人确认），已跳过该成员，群聊继续".to_string(),
+                )),
+                true,
+              )
+              .await;
+            return Some(None);
+          }
+          tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+          let state = {
+            let locked = self.inner.lock().await;
+            locked
+              .store
+              .group_chats
+              .iter()
+              .find(|g| g.id == group_id)
+              .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+              .map(|m| (m.status, m.content.clone()))
+          };
+          match state {
+            Some((GroupReplyStatus::Done, content)) if !content.trim().is_empty() => {
+              return Some(Some(content));
+            }
+            Some((GroupReplyStatus::Error, _))
+            | Some((GroupReplyStatus::NeedsAuth, _))
+            | None => return Some(None),
+            _ => {}
+          }
+        }
       }
       crate::protocol_client::ProtocolOutcome::FallbackWebView(reason) => {
         eprintln!(
@@ -34636,20 +34680,10 @@ impl SessionManager {
         };
         completed.push((alias, reply_text));
       } else {
-        for (_, _, rem_msg_id, _, _) in &jobs[pos + 1..] {
-          self
-            .update_group_message_state(
-              &app,
-              &group_id,
-              rem_msg_id,
-              GroupReplyStatus::Error,
-              None,
-              Some(Some("前序评审阶段未完成，已中止后续流程".to_string())),
-              true,
-            )
-            .await;
-        }
-        break;
+        // One member failing (incl. approval timeout) must not kill the
+        // whole review chain; later stages continue with what completed.
+        eprintln!("[group-review] stage {pos} incomplete, continuing with {} completed", completed.len());
+        continue;
       }
     }
   }
@@ -34989,8 +35023,9 @@ impl SessionManager {
         let uid_w = user_msg_id.clone();
         let goal_w = raw_user_content.clone();
         async move {
-          let res_opt = mgr_w
-            .run_group_member_turn_with_failover(
+          let res_opt = tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            mgr_w.run_group_member_turn_with_failover(
               &app_w,
               &gid_w,
               &wk,
@@ -35002,8 +35037,11 @@ impl SessionManager {
               None,
               round,
               None,
-            )
-            .await;
+            ),
+          )
+          .await
+          .ok()
+          .flatten();
           match res_opt {
             Some((_, txt)) => (wslot, wdisplay, wmid, Ok(txt)),
             None => {
