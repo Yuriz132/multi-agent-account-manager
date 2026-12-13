@@ -11,6 +11,8 @@ import android.os.Build
 import android.os.PersistableBundle
 import android.os.SystemClock
 import android.provider.Settings
+import android.view.View
+import android.view.WindowManager
 import android.webkit.WebView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -18,6 +20,8 @@ import androidx.activity.OnBackPressedCallback
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.ProfileStore
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -205,6 +209,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     private var backCallbackInstalled: Boolean = false
 
     override fun load(webView: WebView) {
+        installKeyboardAvoidance()
         if (backCallbackInstalled) return
         val compActivity = activity as? ComponentActivity ?: return
         backCallbackInstalled = true
@@ -234,6 +239,48 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                     }
                 }
             )
+        }
+    }
+
+    /**
+     * Keyboard avoidance for the main (Tauri) activity.
+     *
+     * Tauri's template enables edge-to-edge, under which
+     * windowSoftInputMode=adjustResize no longer shrinks the window and the
+     * IME simply paints over the WebView, hiding the bottom composer
+     * (keyboard occlusion). Consume the IME inset as bottom padding on the
+     * content view so the WebView itself shrinks above the keyboard.
+     * System-bar insets are left to the frontend's safe-area CSS.
+     */
+    @Volatile
+    private var keyboardAvoidanceInstalled: Boolean = false
+
+    private fun installKeyboardAvoidance() {
+        if (keyboardAvoidanceInstalled) return
+        keyboardAvoidanceInstalled = true
+        activity.runOnUiThread {
+            try {
+                @Suppress("DEPRECATION")
+                activity.window.setSoftInputMode(
+                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                )
+                val content = activity.findViewById<View>(android.R.id.content)
+                    ?: return@runOnUiThread
+                val baseBottom = content.paddingBottom
+                ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
+                    val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+                    view.setPadding(
+                        view.paddingLeft,
+                        view.paddingTop,
+                        view.paddingRight,
+                        baseBottom + imeBottom
+                    )
+                    insets
+                }
+                ViewCompat.requestApplyInsets(content)
+            } catch (_: Throwable) {
+                // Best effort: frontend visualViewport fallback still applies.
+            }
         }
     }
 
