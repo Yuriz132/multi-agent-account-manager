@@ -6265,13 +6265,9 @@ impl SessionManager {
               if sender_key.provider_id.is_muse() {
                 push_muse_target(sender_key, false);
               }
-              if sender_key.provider_id.is_muse() || sender_key.provider_id.is_hark() {
-                if let Some(decision) = pick_protocol_auto_approve_decision(&sender_key.provider_id, ap) {
-                  if triggered_waiting.insert((m.id.clone(), ap.approval_id.clone())) {
-                    group_ap.push((g.id.clone(), m.id.clone(), decision));
-                  }
-                }
-              }
+              // Group approvals are decided by the leader AI in the turn
+              // itself; the watcher must not pre-empt it.
+              let _ = ap;
             }
           }
           for c in &locked.store.cue_direct_chats {
@@ -32614,13 +32610,12 @@ impl SessionManager {
     // Group chat must never stall on an approval nobody clicks (LangGraph
     // interrupt/resume pattern): non-dangerous approvals auto-resolve here;
     // dangerous ones fall through to the bounded wait below.
-    let group_auto_approve = AtomicBool::new(true);
     let outcome = auto_resolve_protocol_approvals(
       &member_key.provider_id,
       proxy_url.as_ref(),
       &cookie_header,
       bound_thread_url.as_deref(),
-      &group_auto_approve,
+      &self.auto_approve,
       true,
       initial_outcome,
       Some(prog_tx),
@@ -32791,6 +32786,74 @@ impl SessionManager {
             true,
           )
           .await;
+        // Leader AI decides first (commander / external API member).
+        // Hard-dangerous requests still wait for the human below.
+        let pending = {
+          let locked = self.inner.lock().await;
+          locked
+            .store
+            .group_chats
+            .iter()
+            .find(|g| g.id == group_id)
+            .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+            .and_then(|m| m.pending_approval.clone())
+        };
+        if let Some(ap) = pending {
+          match self.leader_decide_group_approval(group_id, member_key, &ap).await {
+            Some(true) if !is_dangerous_protocol_approval(&ap) => {
+              let decision = ap
+                .options
+                .iter()
+                .find(|o| {
+                  !o.destructive
+                    && (o.decision.to_ascii_lowercase().starts_with("allow")
+                      || o.decision.to_ascii_lowercase().starts_with("approve"))
+                })
+                .map(|o| o.decision.clone())
+                .unwrap_or_else(|| "allow_once".to_string());
+              let _ = self
+                .resolve_group_approval(
+                  app,
+                  group_id.to_string(),
+                  msg_id.to_string(),
+                  decision,
+                  None,
+                )
+                .await;
+            }
+            Some(false) => {
+              self
+                .update_group_message_state(
+                  app,
+                  group_id,
+                  msg_id,
+                  GroupReplyStatus::Error,
+                  None,
+                  Some(Some("领导 AI 已拒绝该审批，群聊继续".to_string())),
+                  true,
+                )
+                .await;
+              return Some(None);
+            }
+            _ => {
+              // No leader verdict (or leader tried to approve a dangerous
+              // request): auto-approve non-dangerous, else human wait below.
+              if let Some(decision) =
+                pick_protocol_auto_approve_decision(&member_key.provider_id, &ap)
+              {
+                let _ = self
+                  .resolve_group_approval(
+                    app,
+                    group_id.to_string(),
+                    msg_id.to_string(),
+                    decision,
+                    None,
+                  )
+                  .await;
+              }
+            }
+          }
+        }
         // Bounded human-in-the-loop wait: if nobody decides within 120s,
         // skip this member so commander/review pipelines keep moving
         // instead of hanging forever. A decision resumes via
@@ -33039,6 +33102,74 @@ impl SessionManager {
     }
     eprintln!("[smoke] done, exiting");
     app.exit(0);
+  }
+
+
+  /// Ask the group leader AI (commander if it is an external API member,
+  /// otherwise the first external API member) to decide an approval.
+  /// Returns Some(true)=approve, Some(false)=deny, None=no leader / no verdict.
+  async fn leader_decide_group_approval(
+    &self,
+    group_id: &str,
+    requester: &AccountKey,
+    approval: &DirectApprovalRequest,
+  ) -> Option<bool> {
+    let agent = {
+      let locked = self.inner.lock().await;
+      let grp = locked.store.group_chats.iter().find(|g| g.id == group_id)?;
+      let mut candidates: Vec<AccountKey> = Vec::new();
+      if let Some(cmd) = &grp.commander {
+        candidates.push(cmd.clone());
+      }
+      for m in &grp.members {
+        if !candidates.contains(m) {
+          candidates.push(m.clone());
+        }
+      }
+      candidates
+        .into_iter()
+        .filter(|k| k != requester && k.provider_id.is_external())
+        .find_map(|k| {
+          locked
+            .store
+            .external_agents
+            .iter()
+            .find(|e| e.account_key() == k)
+            .cloned()
+        })?
+    };
+    let options = approval
+      .options
+      .iter()
+      .map(|o| format!("{} ({})", o.label, o.decision))
+      .collect::<Vec<_>>()
+      .join(", ");
+    let prompt = format!(
+      "你是这个群聊的领导 AI。群成员执行任务时遇到一个需要审批的操作，请你替用户拍板。\n审批内容：{}\n补充说明：{}\n可选决定：{}\n规则：普通工具调用、浏览、读取、运行命令、上传下载等正常任务操作回复 APPROVE；涉及删除、支付、购买、订阅、转账、密码、凭据、注销、退出登录的操作必须回复 DENY。只回复一个词：APPROVE 或 DENY，不要解释。",
+      approval.summary,
+      approval.display_hint.as_deref().unwrap_or("无"),
+      if options.is_empty() { "允许一次 / 拒绝".to_string() } else { options }
+    );
+    let verdict = tokio::time::timeout(
+      std::time::Duration::from_secs(60),
+      crate::group_transport::execute_openai_api_turn(
+        &agent,
+        "你是群聊领导 AI，负责审批成员的操作请求，只回复 APPROVE 或 DENY。",
+        &prompt,
+        |_| {},
+      ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let v = verdict.trim().to_ascii_uppercase();
+    if v.contains("APPROVE") {
+      Some(true)
+    } else if v.contains("DENY") {
+      Some(false)
+    } else {
+      None
+    }
   }
 
   #[allow(clippy::too_many_arguments)]
